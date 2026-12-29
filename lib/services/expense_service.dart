@@ -3,6 +3,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:hive/hive.dart';
 import '../models/expense.dart';
+import 'alarm_service.dart';
 
 class ExpenseService {
   static final Box<Expense> expenseBox =
@@ -92,12 +93,14 @@ class ExpenseService {
             expense,
           );
         }
+        unawaited(AlarmService.syncExpenseDatesFromLocal());
       },
     );
   }
 
   static Future<void> addExpense(Expense expense) async {
     await expenseBox.put(expense.id, expense);
+    await AlarmService.syncExpenseDatesFromLocal();
     final ref = _userExpensesRef;
     if (ref != null) {
       await ref.doc(expense.id).set(expense.toMap());
@@ -106,6 +109,7 @@ class ExpenseService {
 
   static Future<void> updateExpense(Expense expense) async {
     await expenseBox.put(expense.id, expense);
+    await AlarmService.syncExpenseDatesFromLocal();
     final ref = _userExpensesRef;
     if (ref != null) {
       await ref.doc(expense.id).update(expense.toMap());
@@ -114,6 +118,7 @@ class ExpenseService {
 
   static Future<void> deleteExpense(String id) async {
     await expenseBox.delete(id);
+    await AlarmService.syncExpenseDatesFromLocal();
     final ref = _userExpensesRef;
     if (ref != null) {
       await ref.doc(id).delete();
@@ -147,6 +152,20 @@ class ExpenseService {
         expense,
       );
     }
+    await AlarmService.syncExpenseDatesFromLocal();
+  }
+
+  static bool hasExpenseForDate(DateTime date) {
+    final target = date.toLocal();
+    for (final expense in expenseBox.values) {
+      final local = expense.date.toLocal();
+      if (local.year == target.year &&
+          local.month == target.month &&
+          local.day == target.day) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static List<Expense> getExpenses() {
@@ -384,6 +403,7 @@ class ExpenseService {
   static Future<void> clearUserSession() async {
     await stopFirestoreListener();
     await clearLocalExpenses();
+    await AlarmService.clearActiveUser();
 
     _activeUserId = null;
   }

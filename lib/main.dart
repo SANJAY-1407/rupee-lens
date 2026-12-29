@@ -11,6 +11,8 @@ import 'services/theme_service.dart';
 import 'services/auth_service.dart';
 import 'services/expense_service.dart';
 import 'screens/home_screen.dart';
+import 'screens/alarm_screen.dart';
+import 'services/alarm_service.dart';
 import 'services/notification_service.dart';
 import 'login_screen.dart';
 import 'splash_screen.dart';
@@ -33,8 +35,11 @@ Future<void> main() async {
   // Timezone
   tz.initializeTimeZones();
 
-  // Notifications
+  // Notifications & Custom Daily Alarm
   await NotificationService.initialize();
+  await AlarmService.initialize(
+    onAlarmTriggered: RupeeLensAppState.openAlarmScreen,
+  );
   await NotificationService.scheduleDailyReminder();
 
   runApp(const RupeeLensApp());
@@ -48,12 +53,40 @@ class RupeeLensApp extends StatefulWidget {
 }
 
 class RupeeLensAppState extends State<RupeeLensApp> {
+  static final GlobalKey<NavigatorState> navigatorKey =
+      GlobalKey<NavigatorState>();
+  static bool _isAlarmRouteOpen = false;
+
+  static void openAlarmScreen(AlarmTriggerPayload payload) {
+    if (_isAlarmRouteOpen) return;
+    final navigator = navigatorKey.currentState;
+    if (navigator == null) return;
+
+    _isAlarmRouteOpen = true;
+    navigator
+        .push(
+          MaterialPageRoute(
+            fullscreenDialog: true,
+            builder: (_) => AlarmScreen(payload: payload),
+          ),
+        )
+        .whenComplete(() {
+          _isAlarmRouteOpen = false;
+        });
+  }
+
   String? syncedUserId;
 
   @override
   void initState() {
     super.initState();
     loadTheme();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final pending = await AlarmService.consumePendingAlarm();
+      if (pending != null) {
+        openAlarmScreen(pending);
+      }
+    });
   }
 
   Future<void> loadTheme() async {
@@ -75,6 +108,9 @@ class RupeeLensAppState extends State<RupeeLensApp> {
 
     // Upload existing local expenses to Firestore
     await ExpenseService.syncLocalToCloud();
+
+    // Sync custom alarm settings & expense dates for this account
+    await AlarmService.syncForCurrentUser();
   }
 
   static final ValueNotifier<ThemeMode> themeNotifier =
@@ -86,6 +122,7 @@ class RupeeLensAppState extends State<RupeeLensApp> {
       valueListenable: themeNotifier,
       builder: (context, ThemeMode currentMode, child) {
         return MaterialApp(
+          navigatorKey: navigatorKey,
           debugShowCheckedModeBanner: false,
 
           title: "RupeeLens",

@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart' show kIsWeb, defaultTargetPlatform, TargetPlatform;
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:timezone/timezone.dart' as tz;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'alarm_service.dart';
 
 class NotificationService {
   static final FlutterLocalNotificationsPlugin
@@ -14,6 +16,8 @@ class NotificationService {
   static const String reminderEnabledKey = 'daily_reminder_enabled';
 
   static Future<void> initialize() async {
+    if (kIsWeb) return;
+
     const AndroidInitializationSettings androidSettings =
     AndroidInitializationSettings('@mipmap/ic_launcher');
 
@@ -36,6 +40,8 @@ class NotificationService {
     required String title,
     required String body,
   }) async {
+    if (kIsWeb) return;
+
     const AndroidNotificationDetails androidDetails =
     AndroidNotificationDetails(
       'rupeelens_channel',
@@ -120,6 +126,15 @@ class NotificationService {
 
   // Schedule daily reminder using saved time
   static Future<void> scheduleDailyReminder() async {
+    if (kIsWeb) return;
+
+    // On Android, the native custom full-screen AlarmService handles daily
+    // scheduling and expense checking so duplicate notifications are avoided.
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      await AlarmService.syncForCurrentUser();
+      return;
+    }
+
     final reminderTime = await getReminderTime();
 
     final now = tz.TZDateTime.now(
@@ -169,6 +184,13 @@ class NotificationService {
   // Called when today's expense has been added.
   // Cancels today's reminder and schedules the next day's reminder.
   static Future<void> markTodayExpenseAdded() async {
+    if (kIsWeb) return;
+
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      await AlarmService.syncExpenseDatesFromLocal();
+      return;
+    }
+
     await flutterLocalNotificationsPlugin.cancel(
       dailyReminderId,
     );
@@ -178,6 +200,8 @@ class NotificationService {
 
   // Schedule reminder specifically for tomorrow
   static Future<void> scheduleTomorrowReminder() async {
+    if (kIsWeb) return;
+
     final reminderTime = await getReminderTime();
 
     final now = tz.TZDateTime.now(
@@ -220,6 +244,12 @@ class NotificationService {
 
   // Cancel reminder completely
   static Future<void> cancelDailyReminder() async {
+    if (kIsWeb) return;
+
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      await AlarmService.cancelAlarm();
+    }
+
     await flutterLocalNotificationsPlugin.cancel(
       dailyReminderId,
     );

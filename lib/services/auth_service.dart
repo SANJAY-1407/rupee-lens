@@ -1,5 +1,6 @@
 import 'package:firebase_auth/firebase_auth.dart';
 
+import 'alarm_service.dart';
 import 'expense_service.dart';
 
 class AuthService {
@@ -21,6 +22,7 @@ class AuthService {
 
     // Load only this user's expenses into local Hive.
     await ExpenseService.switchUser();
+    await AlarmService.syncForCurrentUser();
 
     return credential;
   }
@@ -36,6 +38,7 @@ class AuthService {
 
     // New user gets only their own Firestore expenses.
     await ExpenseService.switchUser();
+    await AlarmService.syncForCurrentUser();
 
     return credential;
   }
