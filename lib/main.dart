@@ -39,6 +39,7 @@ Future<void> main() async {
   await NotificationService.initialize();
   await AlarmService.initialize(
     onAlarmTriggered: RupeeLensAppState.openAlarmScreen,
+    onAlarmFinished: RupeeLensAppState.closeAlarmScreen,
   );
   await NotificationService.scheduleDailyReminder();
 
@@ -56,23 +57,43 @@ class RupeeLensAppState extends State<RupeeLensApp> {
   static final GlobalKey<NavigatorState> navigatorKey =
       GlobalKey<NavigatorState>();
   static bool _isAlarmRouteOpen = false;
+  static Route<void>? _alarmRoute;
+  static AlarmTriggerPayload? _queuedAlarmPayload;
 
   static void openAlarmScreen(AlarmTriggerPayload payload) {
-    if (_isAlarmRouteOpen) return;
     final navigator = navigatorKey.currentState;
-    if (navigator == null) return;
+    if (navigator == null) {
+      // Navigator is not mounted yet (cold start from an alarm). Show it as
+      // soon as the app has built.
+      _queuedAlarmPayload = payload;
+      return;
+    }
+    if (_isAlarmRouteOpen) return;
 
     _isAlarmRouteOpen = true;
-    navigator
-        .push(
-          MaterialPageRoute(
-            fullscreenDialog: true,
-            builder: (_) => AlarmScreen(payload: payload),
-          ),
-        )
-        .whenComplete(() {
-          _isAlarmRouteOpen = false;
-        });
+    _queuedAlarmPayload = null;
+    final route = MaterialPageRoute<void>(
+      fullscreenDialog: true,
+      builder: (_) => AlarmScreen(payload: payload),
+    );
+    _alarmRoute = route;
+    navigator.push(route).whenComplete(() {
+      if (identical(_alarmRoute, route)) {
+        _alarmRoute = null;
+        _isAlarmRouteOpen = false;
+      }
+    });
+  }
+
+  static void closeAlarmScreen() {
+    final navigator = navigatorKey.currentState;
+    final route = _alarmRoute;
+    if (navigator == null || route == null || !route.isActive) return;
+    // Remove only the alarm route so we can never accidentally pop the
+    // screen underneath it if Dismiss/Snooze already closed the route.
+    navigator.removeRoute(route);
+    _alarmRoute = null;
+    _isAlarmRouteOpen = false;
   }
 
   String? syncedUserId;
@@ -85,6 +106,10 @@ class RupeeLensAppState extends State<RupeeLensApp> {
       final pending = await AlarmService.consumePendingAlarm();
       if (pending != null) {
         openAlarmScreen(pending);
+      }
+      final queued = _queuedAlarmPayload;
+      if (queued != null) {
+        openAlarmScreen(queued);
       }
     });
   }
@@ -103,13 +128,13 @@ class RupeeLensAppState extends State<RupeeLensApp> {
 
     syncedUserId = uid;
 
-    // Start listening for cloud changes
-    ExpenseService.initFirestoreListener();
+    // Load only this account's expenses: clears stale Hive data from any
+    // previous account, fetches the cloud copy, starts the listener and pushes
+    // this account's expense dates to the native alarm store.
+    await ExpenseService.activateForAppStart(uid);
 
-    // Upload existing local expenses to Firestore
-    await ExpenseService.syncLocalToCloud();
-
-    // Sync custom alarm settings & expense dates for this account
+    // Sync this account's alarm settings. Native ensure mode preserves an
+    // alarm that is already registered and still valid.
     await AlarmService.syncForCurrentUser();
   }
 

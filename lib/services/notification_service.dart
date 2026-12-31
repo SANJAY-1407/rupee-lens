@@ -130,8 +130,10 @@ class NotificationService {
 
     // On Android, the native custom full-screen AlarmService handles daily
     // scheduling and expense checking so duplicate notifications are avoided.
+    // Scheduling is done by the Alarm Settings save action and self-healed from
+    // the account-aware sync once Firebase Auth has restored the current user;
+    // doing it here before auth restore would run with the wrong (guest) UID.
     if (defaultTargetPlatform == TargetPlatform.android) {
-      await AlarmService.syncForCurrentUser();
       return;
     }
 

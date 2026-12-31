@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:hive/hive.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/expense.dart';
 import 'alarm_service.dart';
 
@@ -12,6 +13,8 @@ class ExpenseService {
   static final FirebaseFirestore _firestore =
       FirebaseFirestore.instance;
 
+  static const String _ownerPrefsKey = 'expense_local_owner_uid';
+
   static StreamSubscription<QuerySnapshot<Map<String, dynamic>>>?
   _firestoreSubscription;
 
@@ -19,6 +22,63 @@ class ExpenseService {
 
   static String? get _userId =>
       FirebaseAuth.instance.currentUser?.uid;
+
+  static Future<String?> _readLocalOwner() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString(_ownerPrefsKey);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> _writeLocalOwner(String? uid) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (uid == null || uid.isEmpty) {
+        await prefs.remove(_ownerPrefsKey);
+      } else {
+        await prefs.setString(_ownerPrefsKey, uid);
+      }
+    } catch (_) {
+      // Best effort; account scoping still works in memory.
+    }
+  }
+
+  /// Called once the signed-in account is known at app start. Reuses the local
+  /// Hive cache only when it belongs to the same account; otherwise clears it
+  /// first so one account's expenses can never leak into another account's
+  /// daily alarm check or cloud sync.
+  static Future<void> activateForAppStart(String uid) async {
+    if (uid.isEmpty) return;
+    if (_activeUserId == uid) {
+      await AlarmService.syncExpenseDatesFromLocal();
+      return;
+    }
+
+    await stopFirestoreListener();
+
+    final localOwner = await _readLocalOwner();
+    if (localOwner != uid) {
+      await clearLocalExpenses();
+      await _writeLocalOwner(uid);
+    }
+
+    _activeUserId = uid;
+    try {
+      await fetchFromCloud();
+    } catch (_) {
+      // Offline or transient Firestore error: keep the local cache for this
+      // account and let the listener reconcile when connectivity resumes.
+    }
+    try {
+      await syncLocalToCloud();
+    } catch (_) {
+      // Best effort; listener/local state remain valid.
+    }
+    initFirestoreListener();
+    await AlarmService.syncExpenseDatesFromLocal();
+  }
 
   static CollectionReference<Map<String, dynamic>>?
   get _userExpensesRef {
@@ -38,6 +98,7 @@ class ExpenseService {
     // No user logged in
     if (uid == null) {
       await clearLocalExpenses();
+      await _writeLocalOwner(null);
       await stopFirestoreListener();
       _activeUserId = null;
       return;
@@ -53,6 +114,7 @@ class ExpenseService {
 
     // Remove previous user's local expenses
     await clearLocalExpenses();
+    await _writeLocalOwner(uid);
 
     // Mark this user as active
     _activeUserId = uid;
@@ -74,26 +136,34 @@ class ExpenseService {
   }
 
   static void initFirestoreListener() {
+    final uid = _userId;
     final ref = _userExpensesRef;
 
-    if (ref == null) return;
+    if (uid == null || ref == null) return;
 
     _firestoreSubscription?.cancel();
 
     _firestoreSubscription = ref.snapshots().listen(
-          (snapshot) {
+          (snapshot) async {
+        // Never write another account's cloud snapshot into the active user's
+        // local box if the listener emits during an account switch.
+        if (_userId != uid) return;
         for (final doc in snapshot.docs) {
+          if (_userId != uid) return;
           final expense = Expense.fromMap(
             doc.data(),
             doc.id,
           );
 
-          expenseBox.put(
+          await expenseBox.put(
             expense.id,
             expense,
           );
         }
-        unawaited(AlarmService.syncExpenseDatesFromLocal());
+        if (_userId != uid) return;
+        // Await local writes above before syncing, so the native alarm sees
+        // newly fetched expenses immediately.
+        await AlarmService.syncExpenseDatesFromLocal();
       },
     );
   }
@@ -403,6 +473,7 @@ class ExpenseService {
   static Future<void> clearUserSession() async {
     await stopFirestoreListener();
     await clearLocalExpenses();
+    await _writeLocalOwner(null);
     await AlarmService.clearActiveUser();
 
     _activeUserId = null;

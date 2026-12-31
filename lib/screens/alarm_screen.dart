@@ -71,7 +71,11 @@ class _AlarmScreenState extends State<AlarmScreen>
     setState(() => _isActing = true);
     await AlarmService.dismissAlarm();
     if (!mounted) return;
-    Navigator.of(context).pop();
+    // Native dismiss also broadcasts "alarm finished", which may already have
+    // closed this screen. Only pop if this route is still the current one.
+    if (ModalRoute.of(context)?.isCurrent ?? false) {
+      Navigator.of(context).pop();
+    }
   }
 
   Future<void> _handleSnooze() async {
@@ -79,6 +83,8 @@ class _AlarmScreenState extends State<AlarmScreen>
     setState(() => _isActing = true);
     await AlarmService.snoozeAlarm(minutes: _selectedSnoozeMinutes);
     if (!mounted) return;
+    final isCurrent = ModalRoute.of(context)?.isCurrent ?? false;
+    if (!isCurrent) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text('Alarm snoozed for $_selectedSnoozeMinutes minutes.'),
@@ -167,30 +173,6 @@ class _AlarmScreenState extends State<AlarmScreen>
                             // Top branding
                             Column(
                               children: [
-                                if (widget.payload.isTest)
-                                  Container(
-                                    margin: const EdgeInsets.only(bottom: 12),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 14,
-                                      vertical: 5,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      borderRadius: BorderRadius.circular(20),
-                                      color: const Color(0xFF00E5FF).withValues(alpha: 0.16),
-                                      border: Border.all(
-                                        color: const Color(0xFF00E5FF).withValues(alpha: 0.45),
-                                      ),
-                                    ),
-                                    child: const Text(
-                                      'TEST ALARM PREVIEW',
-                                      style: TextStyle(
-                                        color: Color(0xFF00E5FF),
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w800,
-                                        letterSpacing: 1.4,
-                                      ),
-                                    ),
-                                  ),
                                 AnimatedBuilder(
                                   animation: _pulseController,
                                   builder: (context, child) {
@@ -247,7 +229,11 @@ class _AlarmScreenState extends State<AlarmScreen>
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  'Daily Expense Alarm',
+                                  widget.payload.isSnooze
+                                      ? 'Snoozed Alarm'
+                                      : widget.payload.isOneTime
+                                          ? 'One-time Alarm'
+                                          : 'Daily Expense Alarm',
                                   style: TextStyle(
                                     color: Colors.white.withValues(alpha: 0.6),
                                     fontSize: 13,
@@ -344,10 +330,14 @@ class _AlarmScreenState extends State<AlarmScreen>
                                       const SizedBox(height: 20),
 
                                       // Reminder Message
-                                      const Text(
-                                        "You haven't added today's expense yet!",
+                                      Text(
+                                        widget.payload.applyExpenseCheck
+                                            ? "You haven't added today's expense yet!"
+                                            : widget.payload.isSnooze
+                                                ? 'Your snoozed alarm is ringing.'
+                                                : 'Your alarm is ringing.',
                                         textAlign: TextAlign.center,
-                                        style: TextStyle(
+                                        style: const TextStyle(
                                           color: Colors.white,
                                           fontSize: 19,
                                           fontWeight: FontWeight.w700,
@@ -427,50 +417,49 @@ class _AlarmScreenState extends State<AlarmScreen>
                                   ),
                                 ),
                                 const SizedBox(height: 10),
-                                Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
+                                Wrap(
+                                  alignment: WrapAlignment.center,
+                                  spacing: 12,
+                                  runSpacing: 8,
                                   children: _snoozeOptions.map((mins) {
                                     final selected = _selectedSnoozeMinutes == mins;
-                                    return Padding(
-                                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                                      child: GestureDetector(
-                                        onTap: _isActing
-                                            ? null
-                                            : () => setState(() => _selectedSnoozeMinutes = mins),
-                                        child: AnimatedContainer(
-                                          duration: const Duration(milliseconds: 220),
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 18,
-                                            vertical: 10,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            borderRadius: BorderRadius.circular(18),
-                                            gradient: selected
-                                                ? const LinearGradient(
-                                                    colors: [
-                                                      Color(0xFF7C4DFF),
-                                                      Color(0xFF00B8D4),
-                                                    ],
-                                                  )
-                                                : null,
+                                    return GestureDetector(
+                                      onTap: _isActing
+                                          ? null
+                                          : () => setState(() => _selectedSnoozeMinutes = mins),
+                                      child: AnimatedContainer(
+                                        duration: const Duration(milliseconds: 220),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 18,
+                                          vertical: 10,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          borderRadius: BorderRadius.circular(18),
+                                          gradient: selected
+                                              ? const LinearGradient(
+                                                  colors: [
+                                                    Color(0xFF7C4DFF),
+                                                    Color(0xFF00B8D4),
+                                                  ],
+                                                )
+                                              : null,
+                                          color: selected
+                                              ? null
+                                              : Colors.white.withValues(alpha: 0.08),
+                                          border: Border.all(
                                             color: selected
-                                                ? null
-                                                : Colors.white.withValues(alpha: 0.08),
-                                            border: Border.all(
-                                              color: selected
-                                                  ? Colors.transparent
-                                                  : Colors.white.withValues(alpha: 0.16),
-                                            ),
+                                                ? Colors.transparent
+                                                : Colors.white.withValues(alpha: 0.16),
                                           ),
-                                          child: Text(
-                                            '$mins min',
-                                            style: TextStyle(
-                                              color: selected
-                                                  ? Colors.white
-                                                  : Colors.white.withValues(alpha: 0.78),
-                                              fontWeight: FontWeight.w700,
-                                              fontSize: 13,
-                                            ),
+                                        ),
+                                        child: Text(
+                                          '$mins min',
+                                          style: TextStyle(
+                                            color: selected
+                                                ? Colors.white
+                                                : Colors.white.withValues(alpha: 0.78),
+                                            fontWeight: FontWeight.w700,
+                                            fontSize: 13,
                                           ),
                                         ),
                                       ),

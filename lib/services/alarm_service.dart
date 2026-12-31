@@ -1,5 +1,4 @@
-
-import 'dart:async';
+ import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -32,6 +31,20 @@ enum AlarmSoundType {
   }
 }
 
+enum AlarmRepeatMode {
+  daily('daily'),
+  once('once');
+
+  final String value;
+  const AlarmRepeatMode(this.value);
+
+  static AlarmRepeatMode fromValue(String? raw) {
+    return raw == 'once' ? AlarmRepeatMode.once : AlarmRepeatMode.daily;
+  }
+}
+
+const Object _unsetOnceDateTime = Object();
+
 class AlarmSettingsData {
   final bool enabled;
   final int hour;
@@ -40,6 +53,9 @@ class AlarmSettingsData {
   final String soundUri;
   final String soundName;
   final int snoozeMinutes;
+  final AlarmRepeatMode repeatMode;
+  final DateTime? onceDateTime;
+  final bool vibrationEnabled;
 
   const AlarmSettingsData({
     required this.enabled,
@@ -49,6 +65,9 @@ class AlarmSettingsData {
     required this.soundUri,
     required this.soundName,
     required this.snoozeMinutes,
+    required this.repeatMode,
+    required this.onceDateTime,
+    required this.vibrationEnabled,
   });
 
   AlarmSettingsData copyWith({
@@ -59,6 +78,9 @@ class AlarmSettingsData {
     String? soundUri,
     String? soundName,
     int? snoozeMinutes,
+    AlarmRepeatMode? repeatMode,
+    Object? onceDateTime = _unsetOnceDateTime,
+    bool? vibrationEnabled,
   }) {
     return AlarmSettingsData(
       enabled: enabled ?? this.enabled,
@@ -68,6 +90,11 @@ class AlarmSettingsData {
       soundUri: soundUri ?? this.soundUri,
       soundName: soundName ?? this.soundName,
       snoozeMinutes: snoozeMinutes ?? this.snoozeMinutes,
+      repeatMode: repeatMode ?? this.repeatMode,
+      onceDateTime: identical(onceDateTime, _unsetOnceDateTime)
+          ? this.onceDateTime
+          : onceDateTime as DateTime?,
+      vibrationEnabled: vibrationEnabled ?? this.vibrationEnabled,
     );
   }
 
@@ -79,6 +106,9 @@ class AlarmSettingsData {
     soundUri: '',
     soundName: 'Default Alarm',
     snoozeMinutes: 10,
+    repeatMode: AlarmRepeatMode.daily,
+    onceDateTime: null,
+    vibrationEnabled: true,
   );
 }
 
@@ -97,14 +127,18 @@ class SystemRingtone {
 class AlarmTriggerPayload {
   final String soundName;
   final bool usedFallback;
-  final bool isTest;
+  final bool isSnooze;
+  final bool isOneTime;
+  final bool applyExpenseCheck;
   final int snoozeMinutes;
   final DateTime triggerTime;
 
   const AlarmTriggerPayload({
     required this.soundName,
     required this.usedFallback,
-    required this.isTest,
+    required this.isSnooze,
+    required this.isOneTime,
+    required this.applyExpenseCheck,
     required this.snoozeMinutes,
     required this.triggerTime,
   });
@@ -116,7 +150,9 @@ class AlarmTriggerPayload {
           ? map['soundName'] as String
           : 'Default Alarm',
       usedFallback: map['usedFallback'] == true,
-      isTest: map['isTest'] == true,
+      isSnooze: map['isSnooze'] == true,
+      isOneTime: map['isOneTime'] == true,
+      applyExpenseCheck: map['applyExpenseCheck'] == true,
       snoozeMinutes: (map['snoozeMinutes'] as num?)?.toInt() ?? 10,
       triggerTime: millis != null && millis > 0
           ? DateTime.fromMillisecondsSinceEpoch(millis)
@@ -144,8 +180,15 @@ class AlarmService {
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
   static final ValueNotifier<bool> isPreviewPlaying = ValueNotifier(false);
+
+  /// Bumped whenever the native alarm starts ringing or finishes (dismissed,
+  /// snoozed or stopped externally). The settings card listens to this so its
+  /// compact summary never stays stuck on a stale "Ringing now" state.
+  static final ValueNotifier<int> alarmEvents = ValueNotifier<int>(0);
+
   static bool _isInitialized = false;
   static void Function(AlarmTriggerPayload payload)? _onAlarmTriggered;
+  static void Function()? _onAlarmFinished;
 
   static String get _uidSuffix {
     final uid = FirebaseAuth.instance.currentUser?.uid;
@@ -153,6 +196,11 @@ class AlarmService {
   }
 
   static String? get _currentUid => FirebaseAuth.instance.currentUser?.uid;
+
+  /// Account key used by the native alarm store ("guest" or the Firebase UID).
+  static String get currentAccountKey => _uidSuffix;
+
+  static const String _legacyMigrationKey = 'alarm_legacy_migrated_to';
 
   static String _key(String base) => '${base}_$_uidSuffix';
 
@@ -166,9 +214,13 @@ class AlarmService {
 
   static Future<void> initialize({
     void Function(AlarmTriggerPayload payload)? onAlarmTriggered,
+    void Function()? onAlarmFinished,
   }) async {
     if (onAlarmTriggered != null) {
       _onAlarmTriggered = onAlarmTriggered;
+    }
+    if (onAlarmFinished != null) {
+      _onAlarmFinished = onAlarmFinished;
     }
 
     if (!_isAndroid || _isInitialized) return;
@@ -186,16 +238,20 @@ class AlarmService {
             _handleIncomingTrigger(payload);
           }
           break;
+        case 'onAlarmFinished':
+          alarmEvents.value++;
+          _onAlarmFinished?.call();
+          break;
       }
     });
   }
 
   static void _handleIncomingTrigger(AlarmTriggerPayload payload) {
-    // Double-check live Hive box when app is already open (skip for test alarms)
-    if (!payload.isTest && ExpenseService.hasExpenseForDate(DateTime.now())) {
-      unawaited(dismissAlarm());
-      return;
-    }
+    // The expense condition is evaluated authoritatively on the native side using
+    // the active account's persisted expense dates, so it works even when the
+    // Flutter engine (and Hive) is not running. Do not re-check a potentially
+    // stale local Hive box here.
+    alarmEvents.value++;
     _onAlarmTriggered?.call(payload);
   }
 
@@ -204,12 +260,7 @@ class AlarmService {
     try {
       final result = await _channel.invokeMethod<dynamic>('consumePendingAlarm');
       if (result is Map) {
-        final payload = AlarmTriggerPayload.fromMap(result);
-        if (!payload.isTest && ExpenseService.hasExpenseForDate(DateTime.now())) {
-          await dismissAlarm();
-          return null;
-        }
-        return payload;
+        return AlarmTriggerPayload.fromMap(result);
       }
     } catch (_) {
       // Ignore if native side has no pending alarm
@@ -220,17 +271,25 @@ class AlarmService {
   static Future<AlarmSettingsData> loadSettings() async {
     final prefs = await SharedPreferences.getInstance();
 
-    // Migrate legacy global reminder keys once if user has no per-account settings yet
+    // Legacy (pre-account-scoping) global reminder keys may only be migrated
+    // once into the account that is active immediately after the upgrade. After
+    // that, accounts without their own scoped keys start disabled so one
+    // account's reminder can never be inherited by another account on the
+    // same device.
     final hasScopedEnabled = prefs.containsKey(_key('alarm_enabled'));
-    final enabled = hasScopedEnabled
+    final legacyAlreadyMigrated =
+        prefs.getString(_legacyMigrationKey) != null;
+    final allowLegacy = !hasScopedEnabled && !legacyAlreadyMigrated;
+
+    var enabled = hasScopedEnabled
         ? (prefs.getBool(_key('alarm_enabled')) ?? false)
-        : (prefs.getBool('daily_reminder_enabled') ?? false);
+        : (allowLegacy ? (prefs.getBool('daily_reminder_enabled') ?? false) : false);
 
     final hour = prefs.getInt(_key('alarm_hour')) ??
-        prefs.getInt('daily_reminder_hour') ??
+        (allowLegacy ? prefs.getInt('daily_reminder_hour') : null) ??
         20;
     final minute = prefs.getInt(_key('alarm_minute')) ??
-        prefs.getInt('daily_reminder_minute') ??
+        (allowLegacy ? prefs.getInt('daily_reminder_minute') : null) ??
         0;
 
     final soundType = AlarmSoundType.fromValue(
@@ -240,6 +299,35 @@ class AlarmService {
     final soundName =
         prefs.getString(_key('alarm_sound_name')) ?? 'Default Alarm';
     final snoozeMinutes = prefs.getInt(_key('alarm_snooze_minutes')) ?? 10;
+    final repeatMode = AlarmRepeatMode.fromValue(
+      prefs.getString(_key('alarm_repeat_mode')),
+    );
+    final onceMillis = prefs.getInt(_key('alarm_once_millis')) ?? 0;
+    final onceDateTime =
+        onceMillis > 0 ? DateTime.fromMillisecondsSinceEpoch(onceMillis) : null;
+    final vibrationEnabled =
+        prefs.getBool(_key('alarm_vibration_enabled')) ?? true;
+
+    if (allowLegacy) {
+      // Persist the migrated values under this account's scoped keys and mark
+      // legacy migration complete so other accounts start clean.
+      await prefs.setBool(_key('alarm_enabled'), enabled);
+      await prefs.setInt(_key('alarm_hour'), hour);
+      await prefs.setInt(_key('alarm_minute'), minute);
+      await prefs.setString(_legacyMigrationKey, _uidSuffix);
+    }
+
+    // A one-time alarm whose date/time has passed has already fired (or was missed
+    // while the device was off). Never show it as still enabled/scheduled.
+    if (enabled && repeatMode == AlarmRepeatMode.once) {
+      if (onceDateTime == null || !onceDateTime.isAfter(DateTime.now())) {
+        enabled = false;
+        await prefs.setBool(_key('alarm_enabled'), false);
+        if (!_isAndroid) {
+          await prefs.setBool('daily_reminder_enabled', false);
+        }
+      }
+    }
 
     return AlarmSettingsData(
       enabled: enabled,
@@ -249,12 +337,39 @@ class AlarmService {
       soundUri: soundUri,
       soundName: soundName,
       snoozeMinutes: snoozeMinutes,
+      repeatMode: repeatMode,
+      onceDateTime: onceDateTime,
+      vibrationEnabled: vibrationEnabled,
     );
   }
 
+  static Map<String, dynamic> _nativeSettingsArgs(
+    AlarmSettingsData settings, {
+    String? uid,
+    bool preserveExisting = false,
+  }) {
+    return {
+      // Always pass an explicit owner so native code never falls back to a stale
+      // active UID from a previously signed-in account.
+      'uid': uid ?? _currentUid ?? 'guest',
+      'enabled': settings.enabled,
+      'hour': settings.hour,
+      'minute': settings.minute,
+      'soundType': settings.soundType.value,
+      'soundUri': settings.soundUri,
+      'soundName': settings.soundName,
+      'snoozeMinutes': settings.snoozeMinutes,
+      'repeatMode': settings.repeatMode.value,
+      'onceAtMillis': settings.onceDateTime?.millisecondsSinceEpoch ?? 0,
+      'vibrationEnabled': settings.vibrationEnabled,
+      'preserveExisting': preserveExisting,
+    };
+  }
+
   static Future<AlarmScheduleResult> saveAndSchedule(
-    AlarmSettingsData settings,
-  ) async {
+    AlarmSettingsData settings, {
+    bool preserveExisting = false,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
 
     await prefs.setBool(_key('alarm_enabled'), settings.enabled);
@@ -264,13 +379,23 @@ class AlarmService {
     await prefs.setString(_key('alarm_sound_uri'), settings.soundUri);
     await prefs.setString(_key('alarm_sound_name'), settings.soundName);
     await prefs.setInt(_key('alarm_snooze_minutes'), settings.snoozeMinutes);
+    await prefs.setString(_key('alarm_repeat_mode'), settings.repeatMode.value);
+    await prefs.setInt(
+      _key('alarm_once_millis'),
+      settings.onceDateTime?.millisecondsSinceEpoch ?? 0,
+    );
+    await prefs.setBool(
+      _key('alarm_vibration_enabled'),
+      settings.vibrationEnabled,
+    );
 
-    // Keep legacy keys in sync so any legacy reader stays consistent
-    await prefs.setBool('daily_reminder_enabled', settings.enabled);
-    await prefs.setInt('daily_reminder_hour', settings.hour);
-    await prefs.setInt('daily_reminder_minute', settings.minute);
-
+    // Only the non-Android local-notification fallback still reads the legacy
+    // global reminder keys. On Android they must never be written, otherwise the
+    // last saved account's reminder could leak into another account on upgrade.
     if (!_isAndroid) {
+      await prefs.setBool('daily_reminder_enabled', settings.enabled);
+      await prefs.setInt('daily_reminder_hour', settings.hour);
+      await prefs.setInt('daily_reminder_minute', settings.minute);
       return AlarmScheduleResult(scheduled: settings.enabled, exact: false);
     }
 
@@ -278,22 +403,24 @@ class AlarmService {
 
     final result = await _channel.invokeMapMethod<String, dynamic>(
       'saveAndScheduleAlarm',
-      {
-        'uid': _currentUid,
-        'enabled': settings.enabled,
-        'hour': settings.hour,
-        'minute': settings.minute,
-        'soundType': settings.soundType.value,
-        'soundUri': settings.soundUri,
-        'soundName': settings.soundName,
-        'snoozeMinutes': settings.snoozeMinutes,
-      },
+      _nativeSettingsArgs(settings, preserveExisting: preserveExisting),
     );
 
     final millis = (result?['triggerAtMillis'] as num?)?.toInt() ?? 0;
+    // A schedule only counts as successful when native AlarmManager confirmed it.
+    final verified = result?['verified'] == true;
+    final scheduled = result?['saved'] == true &&
+        result?['scheduled'] == true &&
+        verified;
+    if (settings.enabled && !scheduled) {
+      // Never leave Dart prefs claiming the alarm is ON when native scheduling
+      // was not confirmed; otherwise the next screen/launch would show a
+      // misleading "enabled" state that will never ring.
+      await prefs.setBool(_key('alarm_enabled'), false);
+    }
     return AlarmScheduleResult(
-      scheduled: result?['scheduled'] == true,
-      exact: result?['exact'] == true,
+      scheduled: scheduled,
+      exact: scheduled && result?['exact'] == true,
       triggerTime: millis > 0 ? DateTime.fromMillisecondsSinceEpoch(millis) : null,
     );
   }
@@ -301,23 +428,57 @@ class AlarmService {
   static Future<void> syncForCurrentUser() async {
     if (!_isAndroid) return;
     final uid = _currentUid;
+    final settings = await loadSettings();
+
     if (uid == null || uid.isEmpty) {
-      await clearActiveUser();
+      // Guest profile: keep its own alarm working instead of cancelling it on
+      // every app launch. Native ensure mode preserves an already-valid alarm.
+      try {
+        final result = await _channel.invokeMapMethod<String, dynamic>(
+          'saveAndScheduleAlarm',
+          _nativeSettingsArgs(settings, uid: 'guest', preserveExisting: true),
+        );
+        await _reconcileNativeResult(settings, result);
+      } catch (_) {
+        // Native side unavailable; do not crash startup.
+      }
       return;
     }
 
-    final settings = await loadSettings();
     await syncExpenseDatesFromLocal();
-    await _channel.invokeMethod('saveAndScheduleAlarm', {
-      'uid': uid,
-      'enabled': settings.enabled,
-      'hour': settings.hour,
-      'minute': settings.minute,
-      'soundType': settings.soundType.value,
-      'soundUri': settings.soundUri,
-      'soundName': settings.soundName,
-      'snoozeMinutes': settings.snoozeMinutes,
-    });
+
+    // preserveExisting=true makes native keep an equivalent, still-pending alarm
+    // (so opening the app near the alarm time cannot cancel an imminent ring) and
+    // only reschedule when the stored schedule is missing, stale or needs exact
+    // mode. Disabled sync only cancels the daily alarm and preserves pending snoozes.
+    try {
+      final result = await _channel.invokeMapMethod<String, dynamic>(
+        'saveAndScheduleAlarm',
+        _nativeSettingsArgs(settings, uid: uid, preserveExisting: true),
+      );
+      await _reconcileNativeResult(settings, result);
+    } catch (_) {
+      // Native side unavailable; do not crash startup.
+    }
+  }
+
+  /// Keeps Dart preferences honest when native scheduling refuses a saved
+  /// configuration (for example a one-time alarm that already fired and was
+  /// consumed natively while the app was terminated). Without this the card
+  /// would keep showing "Enabled" for an alarm that can never fire again.
+  static Future<void> _reconcileNativeResult(
+    AlarmSettingsData settings,
+    Map<String, dynamic>? result,
+  ) async {
+    if (!settings.enabled || result == null) return;
+    final verified = result['verified'] == true;
+    final scheduled = result['scheduled'] == true;
+    final mode = result['mode']?.toString() ?? '';
+    if (verified && scheduled) return;
+    if (mode == 'one_time_past' || mode == 'failed' || mode == 'persist_failed') {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_key('alarm_enabled'), false);
+    }
   }
 
   static Future<void> syncExpenseDatesFromLocal() async {
@@ -454,18 +615,6 @@ class AlarmService {
     }
   }
 
-  static Future<void> triggerTestAlarm(AlarmSettingsData settings) async {
-    if (!_isAndroid) return;
-    await stopPreview();
-    await _channel.invokeMethod('triggerTestAlarm', {
-      'uid': _currentUid,
-      'soundType': settings.soundType.value,
-      'soundUri': settings.soundUri,
-      'soundName': settings.soundName,
-      'snoozeMinutes': settings.snoozeMinutes,
-    });
-  }
-
   static Future<void> dismissAlarm() async {
     if (!_isAndroid) return;
     try {
@@ -479,10 +628,12 @@ class AlarmService {
     if (!_isAndroid) return null;
     final settings = await loadSettings();
     final millis = await _channel.invokeMethod<num>('snoozeAlarm', {
+      'uid': _currentUid,
       'minutes': minutes,
       'soundType': settings.soundType.value,
       'soundUri': settings.soundUri,
       'soundName': settings.soundName,
+      'vibrationEnabled': settings.vibrationEnabled,
     });
     if (millis != null && millis > 0) {
       return DateTime.fromMillisecondsSinceEpoch(millis.toInt());
@@ -509,9 +660,9 @@ class AlarmService {
   static Future<bool> canUseFullScreenIntent() async {
     if (!_isAndroid) return true;
     try {
-      return await _channel.invokeMethod<bool>('canUseFullScreenIntent') ?? true;
+      return await _channel.invokeMethod<bool>('canUseFullScreenIntent') ?? false;
     } catch (_) {
-      return true;
+      return false;
     }
   }
 
@@ -522,10 +673,51 @@ class AlarmService {
     } catch (_) {}
   }
 
+  static Future<Map<String, dynamic>?> getAlarmDiagnostics() async {
+    if (!_isAndroid) return null;
+    try {
+      return await _channel.invokeMapMethod<String, dynamic>('getAlarmDiagnostics');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> clearDiagnosticLog() async {
+    if (!_isAndroid) return;
+    try {
+      await _channel.invokeMethod('clearDiagnosticLog');
+    } catch (_) {}
+  }
+
   static Future<void> openAppNotificationSettings() async {
     if (!_isAndroid) return;
     try {
       await _channel.invokeMethod('openAppNotificationSettings');
+    } catch (_) {}
+  }
+
+  static Future<bool> areNotificationsEnabled() async {
+    if (!_isAndroid) return true;
+    try {
+      return await _channel.invokeMethod<bool>('areNotificationsEnabled') ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  static Future<bool> isIgnoringBatteryOptimizations() async {
+    if (!_isAndroid) return true;
+    try {
+      return await _channel.invokeMethod<bool>('isIgnoringBatteryOptimizations') ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  static Future<void> openBatteryOptimizationSettings() async {
+    if (!_isAndroid) return;
+    try {
+      await _channel.invokeMethod('openBatteryOptimizationSettings');
     } catch (_) {}
   }
 }
